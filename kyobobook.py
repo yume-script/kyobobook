@@ -17,6 +17,7 @@ BookOasis 필수 계약:
     - apply(self, db_type, book_id, item_data)
 """
 import re
+import logging
 import datetime
 import concurrent.futures
 from collections import OrderedDict
@@ -26,6 +27,8 @@ import requests
 from lxml.html import fromstring, tostring
 
 from plugins.metadata.base import BaseMetadataProvider
+
+logger = logging.getLogger("bookoasis.plugin.kyobobook")
 
 BASE_URL = "http://www.kyobobook.co.kr"
 SEARCH_URL = "https://search.kyobobook.co.kr/web/search?vPstrKeyWord={}"
@@ -85,6 +88,8 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
          "type": "checkbox", "default": False},
         {"key": "APPEND_TOC", "label": "목차가 있으면 책소개에 덧붙이기",
          "type": "checkbox", "default": True},
+        {"key": "ENABLE_LOGGING", "label": "로그 남기기",
+         "type": "checkbox", "default": False},
     ]
 
     # 자동 업데이트를 사용하려면 raw_base_url을 실제 저장소 경로로 바꾸십시오.
@@ -99,15 +104,27 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
     }
 
     # ------------------------------------------------------------------
+    # 로깅 헬퍼: "로그 남기기" 설정이 켜져 있을 때만 기록
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _log(cfg, level, msg, *args):
+        if not bool((cfg or {}).get("ENABLE_LOGGING", False)):
+            return
+        logger.log(level, "[kyobobook] " + msg, *args)
+
+    # ------------------------------------------------------------------
     # 코어 필수 계약: search / apply
     # ------------------------------------------------------------------
 
     def search(self, db_type, query):
         q = str(query or "").strip()
+        cfg = self.get_plugin_config(db_type, default={})
+
         if not q:
+            self._log(cfg, logging.DEBUG, "빈 검색어로 호출됨 - 즉시 빈 결과 반환")
             return {"success": True, "items": []}
 
-        cfg = self.get_plugin_config(db_type, default={})
         try:
             max_results = int(cfg.get("MAX_RESULTS", 5) or 5)
         except (TypeError, ValueError):
@@ -117,20 +134,29 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         session = self._new_session()
         isbn = self._extract_isbn(q)
 
+        self._log(cfg, logging.INFO, "검색 시작: query=%r isbn=%r max_results=%s",
+                   q, isbn, max_results)
+
         try:
             search_url = SEARCH_URL.format(quote(isbn if isbn else q))
             resp = session.get(search_url, timeout=15)
             resp.encoding = "utf-8"
             root = fromstring(resp.text)
         except Exception as e:
+            self._log(cfg, logging.ERROR, "검색 요청 실패: %s", e)
             return {"success": False, "error": f"교보문고 검색 요청 실패: {e}"}
 
         try:
             candidate_urls = self._parse_search_results(root, q, isbn, max_results)
         except Exception as e:
+            self._log(cfg, logging.ERROR, "검색 결과 파싱 실패: %s", e)
             return {"success": False, "error": f"검색 결과 파싱 실패: {e}"}
 
+        self._log(cfg, logging.DEBUG, "검색 결과 후보 %d건: %s",
+                   len(candidate_urls), candidate_urls)
+
         if not candidate_urls:
+            self._log(cfg, logging.INFO, "검색 결과 없음: query=%r", q)
             return {"success": True, "items": []}
 
         items = []
@@ -140,21 +166,29 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
                 for url in candidate_urls
             }
             for future in concurrent.futures.as_completed(futures):
+                url = futures[future]
                 try:
                     item = future.result()
-                except Exception:
+                except Exception as e:
                     item = None
+                    self._log(cfg, logging.WARNING, "상세 페이지 조회 실패: url=%s error=%s", url, e)
                 if item:
                     items.append(item)
+                else:
+                    self._log(cfg, logging.DEBUG, "상세 페이지에서 아이템을 만들지 못함: url=%s", url)
 
         # 검색 관련도(원래 목록 순서) 기준으로 재정렬
         order = {url: i for i, url in enumerate(candidate_urls)}
         items.sort(key=lambda it: order.get(it.get("source_url"), 999))
 
+        self._log(cfg, logging.INFO, "검색 완료: query=%r 결과 %d건", q, len(items))
         return {"success": True, "items": items}
 
     def apply(self, db_type, book_id, item_data):
+        cfg = self.get_plugin_config(db_type, default={})
+
         if not item_data:
+            self._log(cfg, logging.WARNING, "apply() 호출되었으나 item_data가 비어있음: book_id=%s", book_id)
             return False, "적용할 메타데이터가 없습니다."
 
         gateway = self.get_db_gateway(db_type)
@@ -163,10 +197,11 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         try:
             rows = gateway.fetch_all("PRAGMA table_info(books)")
             columns = {row["name"] for row in rows}
-        except Exception:
+        except Exception as e:
             # 스키마 조회에 실패하면(SQLite가 아니거나 접근 불가) 후보의
             # 첫 번째 이름을 그대로 사용해 최선을 다해 시도합니다.
             columns = None
+            self._log(cfg, logging.DEBUG, "books 테이블 스키마 조회 실패, 기본 후보 컬럼 사용: %s", e)
 
         updates = {}
         for key, candidates in FIELD_CANDIDATES.items():
@@ -191,6 +226,9 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
                 updates[target_col] = value
 
         if not updates:
+            self._log(cfg, logging.ERROR,
+                       "books 테이블에서 매핑 가능한 컬럼을 찾지 못함: book_id=%s item_keys=%s",
+                       book_id, list(item_data.keys()))
             return False, (
                 "books 테이블에서 매핑 가능한 컬럼을 찾지 못했습니다. "
                 "kyobobook.py 상단의 FIELD_CANDIDATES를 실제 스키마에 맞게 조정하세요."
@@ -202,8 +240,11 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         try:
             gateway.execute(f"UPDATE books SET {set_clause} WHERE id = ?", params)
         except Exception as e:
+            self._log(cfg, logging.ERROR, "메타데이터 저장 실패: book_id=%s error=%s", book_id, e)
             return False, f"메타데이터 저장 실패: {e}"
 
+        self._log(cfg, logging.INFO, "메타데이터 적용 완료: book_id=%s columns=%s",
+                   book_id, list(updates.keys()))
         return True, "교보문고 메타데이터를 적용했습니다."
 
     # ------------------------------------------------------------------
