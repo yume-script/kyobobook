@@ -37,8 +37,12 @@ Next.js(React) 렌더링 페이지로 완전히 바뀌었습니다. 주요 변�
 """
 
 import contextlib
+import logging
+import os
 import re
+import traceback
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from urllib.parse import quote, urljoin
 
 import requests
@@ -46,15 +50,43 @@ from lxml.html import fromstring, tostring
 
 from plugins.metadata.base import BaseMetadataProvider
 
+# ----------------------------------------------------------------------
+# 디버그 로깅
+# ----------------------------------------------------------------------
+# 설정(config_schema)의 "ENABLE_LOGGING" 체크박스가 켜져 있을 때만 실제로
+# 파일에 기록된다. 로그 파일은 이 파일과 같은 폴더(plugins/metadata/kyobobook/)
+# 안에 "kyobobook_debug.log"로 생성되며, 500KB씩 최대 3개까지 순환 보관한다.
+_LOG_FILE_NAME = 'kyobobook_debug.log'
+_logger = logging.getLogger('bookoasis.kyobobook')
+_logger.setLevel(logging.DEBUG)
+_logger.propagate = False  # 코어 로거로 전파하지 않음 (중복 출력 방지)
+
+if not _logger.handlers:
+    try:
+        log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), _LOG_FILE_NAME)
+        _handler = RotatingFileHandler(
+            log_path, maxBytes=512 * 1024, backupCount=3, encoding='utf-8')
+        _handler.setFormatter(logging.Formatter(
+            '%(asctime)s [%(levelname)s] %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+        _logger.addHandler(_handler)
+    except Exception:
+        # 로그 파일을 만들 수 없는 환경(권한 등)이면 조용히 무시하고
+        # stderr로만 내보내는 핸들러를 대신 붙인다.
+        _fallback = logging.StreamHandler()
+        _fallback.setFormatter(logging.Formatter('[kyobobook] %(levelname)s %(message)s'))
+        _logger.addHandler(_fallback)
+
 # 2026-08 기준: 상품 상세 페이지
 PRODUCT_BASE_URL = 'https://product.kyobobook.co.kr'
 DETAIL_URL = PRODUCT_BASE_URL + '/detail/%s'  # %s = 상품코드 (예: S000220308313), ISBN 아님
 
-# 검색 URL: publisher-info 링크(pbcmCode 검색)에서 확인된 새 패턴.
-# 결과 페이지 마크업은 미확인 상태이며, 확보되는 대로 _parse_search_results를
-# 다시 맞춰야 한다.
+# 검색 URL: 사용자가 확인해 준 실제 검색 진입 URL 패턴.
+# 예) https://search.kyobobook.co.kr/search?keyword=사랑하여&gbCode=TOT&target=total
+#   - gbCode=TOT: 통합검색(교보문고 전체 몰). eBook만 검색하려면 EBK, sam은 SAM, 핫트랙스는 HTS
+#     (검색 페이지 상단 <select id="gbCode"> 옵션값과 동일)
+#   - target=total: 페이지 내부 hidden input #targetHidden 값과 동일한 통합검색 표시
 SEARCH_BASE_URL = 'https://search.kyobobook.co.kr'
-SEARCH_URL = SEARCH_BASE_URL + '/search?keyword=%s'
+SEARCH_URL = SEARCH_BASE_URL + '/search?keyword=%s&gbCode=TOT&target=total'
 
 REQUEST_TIMEOUT = 20
 USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -67,6 +99,7 @@ DEFAULTS = {
     'GET_CATEGORY': True,
     'GET_ALL_AUTHORS': False,
     'APPEND_TOC': True,
+    'ENABLE_LOGGING': False,
 }
 
 # 저자 역할 라벨 중 "주 저자"로 취급할 것들.
@@ -106,6 +139,12 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             'type': 'checkbox',
             'default': DEFAULTS['APPEND_TOC'],
         },
+        {
+            'key': 'ENABLE_LOGGING',
+            'label': '디버그 로그 남기기 (plugins/metadata/kyobobook/kyobobook_debug.log)',
+            'type': 'checkbox',
+            'default': DEFAULTS['ENABLE_LOGGING'],
+        },
     ]
 
     # 자동 업데이트 계약: raw_base_url의 <org>/<repo>/<branch>는
@@ -124,28 +163,66 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
     }
 
     # ------------------------------------------------------------------
+    # 디버그 로깅 헬퍼
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _logging_enabled(cfg):
+        return bool(cfg.get('ENABLE_LOGGING', DEFAULTS['ENABLE_LOGGING']))
+
+    @classmethod
+    def _log(cls, cfg, level, msg, *args):
+        if not cls._logging_enabled(cfg):
+            return
+        _logger.log(level, msg, *args)
+
+    @classmethod
+    def _log_exception(cls, cfg, msg, *args):
+        if not cls._logging_enabled(cfg):
+            return
+        _logger.error(msg, *args)
+        _logger.error(traceback.format_exc())
+
+    # ------------------------------------------------------------------
     # 공통 계약: search / apply
     # ------------------------------------------------------------------
 
     def search(self, db_type, query):
         q = str(query or '').strip()
+        cfg = self.get_plugin_config(db_type, default={})
+
+        self._log(cfg, logging.INFO, '=== search() 시작: db_type=%s query=%r ===', db_type, q)
+        if self._logging_enabled(cfg):
+            self._log(cfg, logging.DEBUG, '현재 설정: %r', cfg)
+
         if not q:
+            self._log(cfg, logging.WARNING, '검색어가 비어 있어 빈 결과를 반환합니다.')
             return {'success': True, 'items': []}
 
-        cfg = self.get_plugin_config(db_type, default={})
         max_results = self._as_int(cfg.get('MAX_DOWNLOADS'), DEFAULTS['MAX_DOWNLOADS'])
         max_results = max(1, min(20, max_results))
+        self._log(cfg, logging.DEBUG, '최대 상세조회 개수: %d', max_results)
 
         try:
-            root = self._fetch_search_page(q)
+            root = self._fetch_search_page(q, cfg)
         except Exception as e:
+            self._log_exception(cfg, '검색 요청 중 예외 발생: query=%r', q)
             return {'success': False, 'error': '교보문고 검색 요청 실패: %s' % e}
 
         if root is None:
+            self._log(cfg, logging.WARNING, '검색 응답이 비어 있습니다. (root is None)')
             return {'success': True, 'items': []}
 
-        candidates = self._parse_search_results(root)
+        candidates = self._parse_search_results(root, cfg)
+        self._log(cfg, logging.INFO, '검색결과 후보 %d건 발견', len(candidates))
+        if self._logging_enabled(cfg):
+            for i, (title_hint, detail_url) in enumerate(candidates[:max_results], 1):
+                self._log(cfg, logging.DEBUG, '  후보[%d]: %r -> %s', i, title_hint, detail_url)
+
         if not candidates:
+            self._log(cfg, logging.WARNING,
+                       '검색결과 후보가 0건입니다. 검색결과 페이지 마크업이 바뀌었거나 '
+                       '차단(403/캡차 등)되었을 수 있습니다. 로그의 응답 상태/본문 길이를 확인하세요.')
             return {'success': True, 'items': []}
 
         items = []
@@ -156,14 +233,26 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
                 item = self._fetch_detail(detail_url, cfg)
             except Exception:
                 # 개별 상세페이지 실패는 건너뛰고 계속 진행
+                self._log_exception(cfg, '상세페이지 조회 실패: url=%s', detail_url)
                 item = None
             if item:
+                self._log(cfg, logging.DEBUG, '상세 파싱 성공: title=%r isbn=%r url=%s',
+                          item.get('title'), item.get('isbn'), detail_url)
                 items.append(item)
+            else:
+                self._log(cfg, logging.WARNING, '상세 파싱 결과 없음(빈 값): url=%s', detail_url)
 
+        self._log(cfg, logging.INFO, '=== search() 종료: 최종 %d건 반환 ===', len(items))
         return {'success': True, 'items': items}
 
     def apply(self, db_type, book_id, item_data):
+        cfg = self.get_plugin_config(db_type, default={})
+        self._log(cfg, logging.INFO, '=== apply() 시작: db_type=%s book_id=%s ===', db_type, book_id)
+        if self._logging_enabled(cfg):
+            self._log(cfg, logging.DEBUG, 'item_data: %r', item_data)
+
         if not item_data:
+            self._log(cfg, logging.WARNING, 'item_data가 비어 있어 적용을 건너뜁니다.')
             return False, '적용할 메타데이터가 없습니다.'
 
         fields = {}
@@ -183,16 +272,22 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             fields['language'] = item_data['language']
 
         if not fields:
+            self._log(cfg, logging.WARNING, '적용 가능한 필드가 없습니다. item_data=%r', item_data)
             return False, '적용할 메타데이터가 없습니다.'
 
         try:
             gateway = self.get_db_gateway(db_type)
             set_clause = ', '.join('%s = ?' % k for k in fields.keys())
             params = list(fields.values()) + [book_id]
+            self._log(cfg, logging.DEBUG, 'UPDATE books SET %s WHERE id = ? / params=%r',
+                       set_clause, params)
             gateway.execute(
                 'UPDATE books SET %s WHERE id = ?' % set_clause, params)
+            self._log(cfg, logging.INFO, 'apply() 성공: book_id=%s fields=%r',
+                       book_id, list(fields.keys()))
             return True, '교보문고 메타데이터를 적용했습니다.'
         except Exception as e:
+            self._log_exception(cfg, 'apply() 중 DB 반영 실패: book_id=%s', book_id)
             return False, '메타데이터 적용 실패: %s' % e
 
     # ------------------------------------------------------------------
@@ -203,38 +298,65 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
     # 실제 검색결과 페이지 소스를 확보하는 대로 _parse_search_results의
     # xpath를 다시 맞춰야 정상 동작합니다.
 
-    def _fetch_search_page(self, query):
+    def _fetch_search_page(self, query, cfg):
         url = SEARCH_URL % quote(query)
+        self._log(cfg, logging.DEBUG, '검색 요청 URL: %s', url)
         resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+        self._log(cfg, logging.DEBUG, '검색 응답 status=%s, 최종 URL=%s, Content-Type=%s',
+                  resp.status_code, resp.url, resp.headers.get('Content-Type'))
         resp.raise_for_status()
         resp.encoding = 'utf-8'
         raw = resp.text.strip()
+        self._log(cfg, logging.DEBUG, '검색 응답 본문 길이: %d자', len(raw))
         if not raw:
+            self._log(cfg, logging.WARNING, '검색 응답 본문이 비어 있습니다.')
             return None
         return fromstring(raw)
 
-    def _parse_search_results(self, root):
-        # 상세페이지와 동일한 디자인 시스템(Tailwind, ink 뷰)을 쓴다는
-        # 가정 하에, 상품 상세로 연결되는 링크를 폭넓게 수집한다.
-        # (검증 필요 — 실제 검색결과 HTML 확보 후 재작성 권장)
+    def _parse_search_results(self, root, cfg=None):
+        # 실제 검색결과 페이지(https://search.kyobobook.co.kr/search?keyword=...
+        # &gbCode=TOT&target=total) HTML을 확인한 결과, 이 페이지는
+        # <main class="container_wrapper"> 안에 <section id="contents"
+        # class="contents_wrap search_v2"> 형태로 결과 영역을 담고 있고,
+        # 상단 헤더(GNB)/배너에도 "…/detail/…" 형태의 링크(예:
+        # event.kyobobook.co.kr/detail/247513 같은 이벤트 페이지)가 섞여 있어
+        # 도메인만으로 "/detail/" 링크를 찾으면 오탐이 생긴다.
+        # 그래서 (1) <main> 안쪽만 보고, (2) product.kyobobook.co.kr/detail/
+        # 로 시작하는 링크만 상품 상세로 인정한다.
+        #
+        # 다만 실제 "책 목록" 마크업(각 상품의 썸네일/제목/저자/가격이
+        # 들어있는 컨테이너, 예상되는 id="result_contents" 등)은 아직
+        # 확보하지 못해, 지금은 위 조건을 만족하는 링크를 폭넓게 모으는
+        # 방식이다. 목록 HTML을 확보하면 정확한 컨테이너/제목 xpath로
+        # 다시 좁혀야 한다.
         found = []
         seen_urls = set()
 
-        link_nodes = root.xpath(
-            '//a[contains(@href,"/detail/") and contains(@href,"kyobobook.co.kr")]'
-            ' | //a[starts-with(@href,"/detail/")]')
+        scope = root.xpath('//main') or [root]
+        link_nodes = []
+        for s in scope:
+            link_nodes.extend(s.xpath(
+                './/a[contains(@href,"product.kyobobook.co.kr/detail/")]'
+                ' | .//a[starts-with(@href,"/detail/")]'))
+
+        if cfg is not None:
+            self._log(cfg, logging.DEBUG,
+                       '<main> 범위 안 상품상세 링크 후보 %d개 발견 (제목 없는 것 포함)',
+                       len(link_nodes))
+
         for a in link_nodes:
             href = a.get('href')
             if not href:
                 continue
             detail_url = urljoin(PRODUCT_BASE_URL, href)
-            if '/detail/' not in detail_url:
+            if 'product.kyobobook.co.kr/detail/' not in detail_url:
                 continue
             if detail_url in seen_urls:
                 continue
             title = re.sub(r'\s{2,}', ' ', a.text_content().strip())
             if not title:
-                # 링크에 텍스트가 없으면(썸네일 이미지 링크 등) 건너뜀
+                # 링크에 텍스트가 없으면(썸네일 이미지 링크 등) 건너뜀 —
+                # 실제로는 대개 같은 상품의 텍스트 링크가 별도로 존재한다.
                 continue
             seen_urls.add(detail_url)
             found.append((title, detail_url))
@@ -246,11 +368,16 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
     # ------------------------------------------------------------------
 
     def _fetch_detail(self, url, cfg):
+        self._log(cfg, logging.DEBUG, '상세페이지 요청: %s', url)
         resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+        self._log(cfg, logging.DEBUG, '상세페이지 응답 status=%s, 최종 URL=%s',
+                  resp.status_code, resp.url)
         resp.raise_for_status()
         resp.encoding = 'utf-8'
         raw = resp.text.strip()
+        self._log(cfg, logging.DEBUG, '상세페이지 응답 본문 길이: %d자', len(raw))
         if not raw:
+            self._log(cfg, logging.WARNING, '상세페이지 응답 본문이 비어 있습니다: %s', url)
             return None
         root = fromstring(raw)
 
@@ -258,11 +385,16 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         if title_node:
             page_title = title_node[0].text_content().strip()
             if not page_title:
+                self._log(cfg, logging.WARNING, '<title>이 비어 있어 중단합니다: %s', url)
                 return None
 
         book_id = self._parse_book_id(url, root)
         title = self._parse_title(root)
+        self._log(cfg, logging.DEBUG, '파싱된 book_id=%r, title=%r', book_id, title)
         if not title or not book_id:
+            self._log(cfg, logging.WARNING,
+                       'title 또는 book_id를 찾지 못해 이 항목을 건너뜁니다: url=%s '
+                       '(title=%r, book_id=%r)', url, title, book_id)
             return None
 
         authors = self._parse_authors(root, cfg)
@@ -299,6 +431,11 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             item['pubdate'] = pubdate.strftime('%Y-%m-%d')
         if language:
             item['language'] = language
+
+        self._log(cfg, logging.DEBUG,
+                   '상세 파싱 필드: authors=%r isbn=%r publisher=%r pubdate=%r '
+                   'cover_url=%r tags=%r series=%r rating=%r',
+                   authors, isbn, publisher, pubdate, cover_url, tags, series, rating)
 
         return item
 

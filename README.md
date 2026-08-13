@@ -31,12 +31,36 @@ kyobobook/
   README.md        # 이 문서
 ```
 
+## 디버그 로그 (검색이 안 될 때 원인 확인용)
+
+설정 화면에 **"디버그 로그 남기기"** 체크박스(`ENABLE_LOGGING`)가 추가되었습니다.
+기본값은 꺼짐(False)이며, 켜두면 다음 정보가 플러그인 폴더의
+`plugins/metadata/kyobobook/kyobobook_debug.log`에 기록됩니다.
+
+- `search()`/`apply()` 호출 시각, 검색어, 현재 설정값
+- 실제로 호출한 검색 URL과 HTTP 응답 상태코드·최종 URL·본문 길이
+- 검색결과 페이지에서 찾은 후보(제목/링크) 개수와 목록
+- 후보가 0건일 때: "검색결과 페이지 마크업이 바뀌었거나 차단(403/캡차 등)되었을
+  수 있습니다" 같은 원인 힌트
+- 상세페이지별 요청 상태코드·본문 길이·파싱된 title/book_id/저자/ISBN/
+  출판사/발행일/표지/분류/시리즈/평점 값
+- 예외 발생 시 전체 스택 트레이스
+- `apply()`가 실제로 실행한 UPDATE 문과 파라미터, 성공/실패 여부
+
+로그 파일은 500KB씩 최대 3개까지 자동 순환(rotate) 보관되므로 무한정
+커지지 않습니다. 문제를 재현한 뒤 이 로그 파일을 열어보면 검색이 안 되는
+지점(검색 URL 자체가 잘못됐는지, 응답은 왔는데 후보를 못 찾는지, 상세페이지
+파싱에서 막히는지)을 바로 확인할 수 있습니다. 로그를 공유해 주시면 그에 맞춰
+`_parse_search_results()`(검색 결과 파싱)를 다시 조정하겠습니다.
+
 ## 검색/조회 로직
 
 **(아래 URL은 2026-08 사이트 개편 이후 구조로 갱신되었습니다 — 자세한 내용은
 바로 아래 "2026-08 갱신" 절 참고)**
 
-- 검색 페이지: `https://search.kyobobook.co.kr/search?keyword=...` (UTF-8 응답, 결과 파싱은 추정 구현)
+- 검색 페이지: `https://search.kyobobook.co.kr/search?keyword=...&gbCode=TOT&target=total`
+  (사용자가 확인해 준 실제 진입 URL. UTF-8 응답, 결과목록 파싱은 아직 추정 구현 — 아래
+  "아직 확인하지 못한 부분" 절 참고)
 - 상세 페이지: `https://product.kyobobook.co.kr/detail/<상품코드>` (UTF-8 응답)
 - `config_schema`의 `MAX_DOWNLOADS`만큼만 검색결과를 상세 조회 (원본의 `maxDownloads`와 동일)
 - 저자/역할 파싱, 발행일 파싱(`YYYY년 M월 D일`), 분류→태그(`▣` 접두사) 변환,
@@ -107,15 +131,39 @@ kyobobook/
 HTML을 기반으로 제목/저자/출판사/발행일/ISBN/표지/분류/책소개 xpath가
 정상 동작함을 확인했습니다.
 
-### 아직 확인하지 못한 부분: 검색 결과 페이지
+### 아직 확인하지 못한 부분: 검색 결과 목록 마크업
 
-`search()`가 호출하는 검색 URL은 상세페이지 안의 출판사 검색 링크에서
-확인된 새 패턴(`https://search.kyobobook.co.kr/search?keyword=...`)으로
-갱신해 두었지만, **검색 결과 페이지 자체의 HTML은 아직 받아보지 못해
-`_parse_search_results()`는 추정 구현(상품 상세로 연결되는 `/detail/`
-링크를 폭넓게 수집)** 상태입니다. 실제 검색 결과 페이지를 열어 HTML을
-저장한 뒤 전달해 주시면 그에 맞춰 `_parse_search_results()`를 정확히
-다시 작성하겠습니다.
+검색 URL은 사용자가 확인해 준 실제 진입 URL로 확정했습니다:
+
+```
+https://search.kyobobook.co.kr/search?keyword=<검색어>&gbCode=TOT&target=total
+```
+
+- `gbCode=TOT`: 통합검색(교보문고 도서 전체). eBook만 검색하려면 `EBK`,
+  sam은 `SAM`, 핫트랙스는 `HTS` (검색창 `<select id="gbCode">` 옵션값과 동일)
+- `target=total`: 페이지 내부 hidden input `#targetHidden`과 동일한 통합검색 표시
+
+받아본 검색결과 페이지 HTML에서 다음까지는 확인했습니다:
+
+- 실제 페이지는 `<main class="container_wrapper">` 안에
+  `<section id="contents" class="contents_wrap search_v2">` 형태로 결과
+  영역을 감싸고 있고, 카테고리 필터 트리(`filter_area`)가 먼저 나옵니다.
+- 상단 헤더(GNB)/배너에도 `event.kyobobook.co.kr/detail/247513`처럼
+  "…/detail/…" 형태의 링크가 섞여 있어, 도메인 없이 `/detail/`만으로
+  링크를 찾으면 오탐이 납니다. 그래서 `_parse_search_results()`는
+  **`<main>` 안쪽만, `product.kyobobook.co.kr/detail/`로 시작하는
+  링크만** 상품 상세로 인정하도록 좁혀 두었습니다(헤더 이벤트 링크가
+  섞여 있어도 제외됨을 단위 테스트로 확인).
+
+다만 정작 **책 목록(썸네일/제목/저자/가격이 들어있는 개별 상품 카드)의
+실제 마크업은 아직 받지 못했습니다** — 보내주신 HTML이 카테고리
+필터 트리 중간에서 끊겨 있어 목록 부분이 포함되지 않았습니다.
+`_parse_search_results()`는 지금은 `<main>` 안에서 위 조건에 맞는
+링크를 폭넓게 모으는 방식이라, 실제로 몇 건이 잡히는지/제목이
+정확히 추출되는지는 목록 HTML을 봐야 확정할 수 있습니다.
+검색결과 페이지 HTML을 필터 영역 아래(예상되는 `id="result_contents"`
+또는 그 부근)까지 포함해서 다시 보내주시면, 정확한 컨테이너·제목·
+저자·가격 xpath로 다시 좁혀드리겠습니다.
 
 ## 참고 / 한계
 
