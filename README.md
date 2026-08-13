@@ -55,17 +55,25 @@ kyobobook/
 
 ## 검색/조회 로직
 
-**(아래 URL은 2026-08 사이트 개편 이후 구조로 갱신되었습니다 — 자세한 내용은
-바로 아래 "2026-08 갱신" 절 참고)**
+**(2026-08 사이트 개편 이후 구조로 갱신되었습니다 — 자세한 내용은 "2026-08 갱신" 절 참고)**
 
-- 검색 페이지: `https://search.kyobobook.co.kr/search?keyword=...&gbCode=TOT&target=total`
-  (사용자가 확인해 준 실제 진입 URL. UTF-8 응답, 결과목록 파싱은 아직 추정 구현 — 아래
-  "아직 확인하지 못한 부분" 절 참고)
+- 검색 페이지: `https://search.kyobobook.co.kr/search?keyword=<검색어>&gbCode=TOT&target=total`
+  (UTF-8 응답. `gbCode=TOT`=통합검색, eBook만 검색하려면 `EBK`/sam은 `SAM`/핫트랙스는 `HTS`)
 - 상세 페이지: `https://product.kyobobook.co.kr/detail/<상품코드>` (UTF-8 응답)
-- `config_schema`의 `MAX_DOWNLOADS`만큼만 검색결과를 상세 조회 (원본의 `maxDownloads`와 동일)
+- 검색결과 페이지는 `<main>` 안 `<ul class="prod_list"><li class="prod_item">` 목록으로
+  서버에서 직접 렌더링되어 있어, 페이지당 제목/ISBN(`data-bid`)/상품코드(`data-pid`)/
+  저자(대표저자는 `class="author rep"`)/출판사/발행일을 곧바로 읽을 수 있습니다.
+  이 버전은 그중 종이책(`product.kyobobook.co.kr/detail/…`)만 대상으로 하며,
+  eBook(`ebook-product.kyobobook.co.kr/…`) 항목은 건너뜁니다.
+- `config_schema`의 `MAX_DOWNLOADS`만큼만 상세페이지를 추가로 조회해 책소개/표지/분류
+  등을 보완합니다 (원본의 `maxDownloads`와 동일한 역할).
+- **이중 안전장치**: 상세페이지 조회가 실패하거나 일부 필드를 못 읽어도, 검색결과
+  목록에서 이미 확보한 제목/ISBN/저자/출판사/발행일로 채워 넣거나(`_fill_from_search_hint`)
+  아예 그 값만으로 최소 항목을 구성합니다(`_item_from_search_hint`). 즉 상세페이지
+  구조가 나중에 또 바뀌어도 검색 자체(제목/저자/ISBN 정도)는 계속 동작합니다.
 - 저자/역할 파싱, 발행일 파싱(`YYYY년 M월 D일`), 분류→태그(`▣` 접두사) 변환,
   목차(TOC) 첨부 옵션의 기본 취지는 원본 플러그인과 동일하게 유지했지만,
-  실제 xpath는 새 상세페이지 구조에 맞춰 다시 작성했습니다.
+  실제 xpath는 새 상세페이지/검색결과 구조에 맞춰 다시 작성했습니다.
 
 ## 적용(`apply`)에 대한 가정
 
@@ -82,7 +90,7 @@ kyobobook/
 1. `kyobobook/` 폴더를 BookOasis 서버의 `plugins/metadata/` 아래에 복사합니다.
 2. 서버를 재시작합니다.
 3. 환경설정 > 플러그인 설정에서 "교보문고 (KyoboBook)"을 활성화하고,
-   최대 조회 수 / 분류 태그 / 전체 저자 / 목차 첨부 옵션을 저장합니다.
+   최대 조회 수 / 분류 태그 / 전체 저자 / 목차 첨부 / 디버그 로그 옵션을 저장합니다.
 4. `is_searchable = True`이므로 수동 메타데이터 검색 모달에 자동 노출됩니다.
 
 ## 자동 업데이트 설정
@@ -97,14 +105,14 @@ kyobobook/
 새 버전을 배포할 때는 `VERSION` 파일의 `"plugin version"` 값을 올리고,
 `raw_base_url`의 파일이 실제로 열리는지(404 아닌지) 확인한 뒤 배포하세요.
 
-## 2026-08 갱신: 교보문고 상품 상세페이지 구조 변경 반영
+## 2026-08 갱신: 교보문고 사이트 개편 대응 (상세페이지 + 검색결과)
 
 교보문고 상세페이지가 예전 EUC-KR 정적 페이지(`detailViewKor.laf?barcode=...`)에서
 `https://product.kyobobook.co.kr/detail/<상품코드>` 형태의 Next.js(React)
-렌더링 페이지로 완전히 바뀐 것을 실제 페이지 HTML로 확인하고 파싱 로직을
-다시 작성했습니다.
+렌더링 페이지로, 검색결과 페이지도 새 UI(`search.kyobobook.co.kr/search?...`)로
+바뀐 것을 실제 페이지 HTML로 확인하고 상세/검색 파싱 로직을 모두 다시 작성했습니다.
 
-주요 차이점:
+### 상세페이지 주요 차이점
 
 - **상품 식별자가 ISBN이 아님**: URL의 `<상품코드>`(예: `S000220308313`)는
   ISBN과 무관한 내부 코드입니다. ISBN은 "기본정보" 표에서 별도로 읽습니다.
@@ -127,53 +135,48 @@ kyobobook/
   "하와이 대저택 — 번역")을 읽어, `GET_ALL_AUTHORS`가 꺼져 있으면
   "저자/지음/글/원작" 계열 역할만 주 저자로 채택합니다.
 
-실제로 사용자가 제공한 `세네카, 오늘을 빼앗기고 있는 당신에게` 상세페이지
-HTML을 기반으로 제목/저자/출판사/발행일/ISBN/표지/분류/책소개 xpath가
-정상 동작함을 확인했습니다.
+### 검색결과 페이지 주요 차이점
 
-### 아직 확인하지 못한 부분: 검색 결과 목록 마크업
-
-검색 URL은 사용자가 확인해 준 실제 진입 URL로 확정했습니다:
-
-```
-https://search.kyobobook.co.kr/search?keyword=<검색어>&gbCode=TOT&target=total
-```
-
-- `gbCode=TOT`: 통합검색(교보문고 도서 전체). eBook만 검색하려면 `EBK`,
-  sam은 `SAM`, 핫트랙스는 `HTS` (검색창 `<select id="gbCode">` 옵션값과 동일)
-- `target=total`: 페이지 내부 hidden input `#targetHidden`과 동일한 통합검색 표시
-
-받아본 검색결과 페이지 HTML에서 다음까지는 확인했습니다:
-
-- 실제 페이지는 `<main class="container_wrapper">` 안에
-  `<section id="contents" class="contents_wrap search_v2">` 형태로 결과
-  영역을 감싸고 있고, 카테고리 필터 트리(`filter_area`)가 먼저 나옵니다.
+- URL이 `https://search.kyobobook.co.kr/search?keyword=...&gbCode=TOT&target=total`로
+  확정되었습니다(과거 `web/search?vPstrKeyWord=...`와 다름).
+- 실제 책 목록은 `<main>` 안 `id="result_contents"` → `ul.prod_list` →
+  `li.prod_item` 반복 구조로, 검색결과가 서버에서 곧바로 렌더링되어
+  있습니다(클라이언트 렌더링 아님). 항목마다:
+  - 제목: `a.prod_info` 안 `span[id^="cmdtName_"]`
+  - 링크: 같은 `a.prod_info`의 `href` — 종이책은
+    `product.kyobobook.co.kr/detail/<코드>`, eBook은 완전히 다른 도메인
+    (`ebook-product.kyobobook.co.kr/...`)이라 이 값만으로 종이책 여부가
+    명확히 갈립니다. 이 플러그인은 종이책만 대상으로 합니다.
+  - ISBN/상품코드: `input.result_checkbox`의 `data-bid`(ISBN) /
+    `data-pid`(상품코드, 상세 URL과 동일)
+  - 저자: `div.prod_author_info` 안 `a[class*="author"]`. 대표 저자
+    (썸네일에 노출되는 1인)는 `class="author rep"`로 표시됨 — 상세페이지의
+    "저자(글)/번역" 같은 역할 라벨이 없어도 이 클래스로 주 저자를 가른다.
+  - 출판사/발행일: `div.prod_publish` 안 `a` 텍스트 / `span.date` 텍스트
 - 상단 헤더(GNB)/배너에도 `event.kyobobook.co.kr/detail/247513`처럼
   "…/detail/…" 형태의 링크가 섞여 있어, 도메인 없이 `/detail/`만으로
-  링크를 찾으면 오탐이 납니다. 그래서 `_parse_search_results()`는
-  **`<main>` 안쪽만, `product.kyobobook.co.kr/detail/`로 시작하는
-  링크만** 상품 상세로 인정하도록 좁혀 두었습니다(헤더 이벤트 링크가
-  섞여 있어도 제외됨을 단위 테스트로 확인).
+  링크를 찾으면 오탐이 났습니다. `<main>` 범위 + `product.kyobobook.co.kr/detail/`
+  전체 URL 일치로 좁혀 헤더 이벤트 링크가 섞여도 제외되는 것을 단위
+  테스트로 확인했습니다.
 
-다만 정작 **책 목록(썸네일/제목/저자/가격이 들어있는 개별 상품 카드)의
-실제 마크업은 아직 받지 못했습니다** — 보내주신 HTML이 카테고리
-필터 트리 중간에서 끊겨 있어 목록 부분이 포함되지 않았습니다.
-`_parse_search_results()`는 지금은 `<main>` 안에서 위 조건에 맞는
-링크를 폭넓게 모으는 방식이라, 실제로 몇 건이 잡히는지/제목이
-정확히 추출되는지는 목록 HTML을 봐야 확정할 수 있습니다.
-검색결과 페이지 HTML을 필터 영역 아래(예상되는 `id="result_contents"`
-또는 그 부근)까지 포함해서 다시 보내주시면, 정확한 컨테이너·제목·
-저자·가격 xpath로 다시 좁혀드리겠습니다.
+실제로 사용자가 제공한 `세네카, 오늘을 빼앗기고 있는 당신에게` 상세페이지와
+`사랑하여` 검색결과 페이지(2건의 종이책 + 1건의 eBook 항목 포함) HTML을
+기반으로, 검색 → 후보 추출 → 상세조회 → (실패 시 검색결과 값으로 대체)
+전체 흐름을 모킹(mock) 테스트로 확인했습니다: 상세조회가 성공하면 상세
+필드가 쓰이고, 상세조회가 완전히 실패해도 검색결과의 제목/ISBN/저자/
+출판사/발행일만으로 항목이 만들어져 반환됩니다.
 
 ## 참고 / 한계
 
 - 이 컨테이너는 `kyobobook.co.kr`로 나가는 네트워크가 허용되어 있지 않아
   실제 사이트를 상대로 한 라이브 요청 테스트는 하지 못했습니다. 대신
-  사용자가 제공한 실제 상세페이지 HTML을 저장해두고 그 안에서 발췌한
-  대표 조각들로 xpath 단위 테스트(제목/저자/역할/ISBN/발행일/출판사/
-  표지/분류/책소개)를 돌려 통과를 확인했습니다.
-- 목차/시리즈/평점은 위에서 설명한 클라이언트 렌더링 특성상 정적 요청만으로는
+  사용자가 제공한 실제 상세페이지·검색결과 페이지 HTML을 저장해두고
+  그 안에서 발췌한 대표 조각들로 xpath 단위 테스트 및 `search()` 전체
+  흐름의 모킹 테스트를 돌려 통과를 확인했습니다.
+- 목차/시리즈/평점은 상세페이지 클라이언트 렌더링 특성상 정적 요청만으로는
   대부분 비어 있을 수 있습니다.
-- 표지 이미지 유효성 검사는 `HEAD` 요청의 `Content-Length`로 1000바이트
-  이하인 이미지(깨진 이미지/기본 noimage)를 걸러냅니다.
-- 검색 결과 파싱은 위 "아직 확인하지 못한 부분"을 참고하세요.
+- 표지 이미지는 상세페이지의 `og:image`에서만 가져오며(검색결과 목록의
+  썸네일은 JS로 지연 로딩되어 정적 HTML에는 URL이 없음), `HEAD` 요청의
+  `Content-Length`로 1000바이트 이하인 이미지(깨진 이미지/기본 noimage)를
+  걸러냅니다.
+- eBook/sam/핫트랙스 검색결과는 현재 건너뜁니다(종이책 서지정보만 대상).

@@ -216,8 +216,9 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         candidates = self._parse_search_results(root, cfg)
         self._log(cfg, logging.INFO, '검색결과 후보 %d건 발견', len(candidates))
         if self._logging_enabled(cfg):
-            for i, (title_hint, detail_url) in enumerate(candidates[:max_results], 1):
-                self._log(cfg, logging.DEBUG, '  후보[%d]: %r -> %s', i, title_hint, detail_url)
+            for i, cand in enumerate(candidates[:max_results], 1):
+                self._log(cfg, logging.DEBUG, '  후보[%d]: %r isbn=%r -> %s',
+                           i, cand.get('title'), cand.get('isbn'), cand.get('detail_url'))
 
         if not candidates:
             self._log(cfg, logging.WARNING,
@@ -226,21 +227,33 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             return {'success': True, 'items': []}
 
         items = []
-        for title_hint, detail_url in candidates:
+        for cand in candidates:
             if len(items) >= max_results:
                 break
+            detail_url = cand['detail_url']
+            item = None
             try:
                 item = self._fetch_detail(detail_url, cfg)
             except Exception:
                 # 개별 상세페이지 실패는 건너뛰고 계속 진행
                 self._log_exception(cfg, '상세페이지 조회 실패: url=%s', detail_url)
-                item = None
+
             if item:
+                # 상세페이지에서 못 채운 필드는 검색결과 목록에서 이미
+                # 확보한 값으로 보완한다.
+                self._fill_from_search_hint(item, cand, cfg)
                 self._log(cfg, logging.DEBUG, '상세 파싱 성공: title=%r isbn=%r url=%s',
                           item.get('title'), item.get('isbn'), detail_url)
                 items.append(item)
             else:
-                self._log(cfg, logging.WARNING, '상세 파싱 결과 없음(빈 값): url=%s', detail_url)
+                # 상세페이지 파싱이 완전히 실패해도, 검색결과 목록 자체에
+                # 제목/ISBN/저자/출판사/발행일이 이미 있으므로 이것만으로도
+                # 최소한의 항목을 만들어 반환한다 (상세 파싱 로직이 사이트
+                # 개편으로 깨지더라도 검색 자체는 계속 동작하도록).
+                item = self._item_from_search_hint(cand, cfg)
+                self._log(cfg, logging.WARNING,
+                           '상세 파싱 실패 — 검색결과 정보만으로 대체 항목 생성: url=%s', detail_url)
+                items.append(item)
 
         self._log(cfg, logging.INFO, '=== search() 종료: 최종 %d건 반환 ===', len(items))
         return {'success': True, 'items': items}
@@ -315,53 +328,137 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
 
     def _parse_search_results(self, root, cfg=None):
         # 실제 검색결과 페이지(https://search.kyobobook.co.kr/search?keyword=...
-        # &gbCode=TOT&target=total) HTML을 확인한 결과, 이 페이지는
-        # <main class="container_wrapper"> 안에 <section id="contents"
-        # class="contents_wrap search_v2"> 형태로 결과 영역을 담고 있고,
-        # 상단 헤더(GNB)/배너에도 "…/detail/…" 형태의 링크(예:
-        # event.kyobobook.co.kr/detail/247513 같은 이벤트 페이지)가 섞여 있어
-        # 도메인만으로 "/detail/" 링크를 찾으면 오탐이 생긴다.
-        # 그래서 (1) <main> 안쪽만 보고, (2) product.kyobobook.co.kr/detail/
-        # 로 시작하는 링크만 상품 상세로 인정한다.
+        # &gbCode=TOT&target=total) HTML을 받아 확인한 구조:
+        #   <main>...<div id="result_contents">...<ul class="prod_list">
+        #     <li class="prod_item"> (교보 종이책 / eBook / sam / 핫트랙스가
+        #       각각 별도 <li class="prod_item"> 블록으로 반복됨)
         #
-        # 다만 실제 "책 목록" 마크업(각 상품의 썸네일/제목/저자/가격이
-        # 들어있는 컨테이너, 예상되는 id="result_contents" 등)은 아직
-        # 확보하지 못해, 지금은 위 조건을 만족하는 링크를 폭넓게 모으는
-        # 방식이다. 목록 HTML을 확보하면 정확한 컨테이너/제목 xpath로
-        # 다시 좁혀야 한다.
+        # 각 <li class="prod_item"> 안에서:
+        #   - 제목: div.prod_name_group 안의 a.prod_info 안
+        #     span[id^="cmdtName_"] (앞의 "[국내도서]" 같은 분류 라벨은 제외됨)
+        #   - 링크: 같은 a.prod_info의 href.
+        #     종이책은 product.kyobobook.co.kr/detail/<코드>,
+        #     eBook은 ebook-product.kyobobook.co.kr/... 로 도메인 자체가 달라서
+        #     이 필드값만으로 종이책 여부를 정확히 가른다. (Calibre 서지정보
+        #     플러그인 목적상 이 버전은 종이책만 대상으로 한다.)
+        #   - ISBN/상품코드: div.prod_item 안 input.result_checkbox의
+        #     data-bid(ISBN 바코드) / data-pid(상품코드, 상세페이지 URL과 동일).
+        #   - 저자: div.prod_author_info 안 a[class*="author"] 각각의 텍스트.
+        #     대표 저자는 class에 "rep"가 포함됨(썸네일에 노출되는 1인).
+        #   - 출판사/발행일: div.prod_publish 안 a 텍스트 / span.date 텍스트.
+        #
+        # 헤더(GNB)/배너의 "…/detail/…" 링크(예: event.kyobobook.co.kr/detail/247513)가
+        # 섞여 오탐되지 않도록 <main> 범위 안에서만 찾는다.
         found = []
         seen_urls = set()
 
         scope = root.xpath('//main') or [root]
-        link_nodes = []
         for s in scope:
-            link_nodes.extend(s.xpath(
-                './/a[contains(@href,"product.kyobobook.co.kr/detail/")]'
-                ' | .//a[starts-with(@href,"/detail/")]'))
+            items = s.xpath('.//ul[contains(@class,"prod_list")]/li[contains(@class,"prod_item")]')
+            if cfg is not None and items:
+                self._log(cfg, logging.DEBUG, '<main> 안 li.prod_item %d개 발견', len(items))
+            for li in items:
+                info_links = li.xpath(
+                    './/div[contains(@class,"prod_name_group")]//a[@class="prod_info"]')
+                if not info_links:
+                    continue
+                a = info_links[0]
+                href = a.get('href')
+                if not href:
+                    continue
+                detail_url = urljoin(PRODUCT_BASE_URL, href)
+                if 'product.kyobobook.co.kr/detail/' not in detail_url:
+                    # eBook(ebook-product.kyobobook.co.kr) 등은 이 버전에서는 건너뜀
+                    continue
+                if detail_url in seen_urls:
+                    continue
 
-        if cfg is not None:
-            self._log(cfg, logging.DEBUG,
-                       '<main> 범위 안 상품상세 링크 후보 %d개 발견 (제목 없는 것 포함)',
-                       len(link_nodes))
+                title_node = a.xpath('.//span[starts-with(@id,"cmdtName_")]')
+                title = re.sub(
+                    r'\s{2,}', ' ',
+                    (title_node[0].text_content() if title_node else a.text_content()).strip())
+                if not title:
+                    continue
+                seen_urls.add(detail_url)
 
-        for a in link_nodes:
-            href = a.get('href')
-            if not href:
-                continue
-            detail_url = urljoin(PRODUCT_BASE_URL, href)
-            if 'product.kyobobook.co.kr/detail/' not in detail_url:
-                continue
-            if detail_url in seen_urls:
-                continue
-            title = re.sub(r'\s{2,}', ' ', a.text_content().strip())
-            if not title:
-                # 링크에 텍스트가 없으면(썸네일 이미지 링크 등) 건너뜀 —
-                # 실제로는 대개 같은 상품의 텍스트 링크가 별도로 존재한다.
-                continue
-            seen_urls.add(detail_url)
-            found.append((title, detail_url))
+                checkbox = li.xpath('.//input[contains(@class,"result_checkbox")]')
+                isbn = checkbox[0].get('data-bid') if checkbox else None
+                product_code = checkbox[0].get('data-pid') if checkbox else None
+
+                authors_rep = []
+                authors_all = []
+                author_block = li.xpath('.//div[@class="prod_author_info"]')
+                if author_block:
+                    for aa in author_block[0].xpath('.//a[contains(@class,"author")]'):
+                        name = aa.text_content().strip()
+                        if not name:
+                            continue
+                        authors_all.append(name)
+                        if 'rep' in (aa.get('class') or '').split():
+                            authors_rep.append(name)
+
+                publisher = None
+                pubdate_text = None
+                pub_node = li.xpath('.//div[@class="prod_publish"]')
+                if pub_node:
+                    plink = pub_node[0].xpath('.//a')
+                    publisher = plink[0].text_content().strip() if plink else None
+                    dnode = pub_node[0].xpath('.//span[@class="date"]')
+                    pubdate_text = dnode[0].text_content().strip() if dnode else None
+
+                found.append({
+                    'title': title,
+                    'detail_url': detail_url,
+                    'isbn': isbn,
+                    'product_code': product_code,
+                    'authors_rep': authors_rep,
+                    'authors_all': authors_all,
+                    'publisher': publisher,
+                    'pubdate_text': pubdate_text,
+                })
 
         return found
+
+    def _fill_from_search_hint(self, item, cand, cfg):
+        """상세페이지 파싱 결과(item)에서 비어 있는 필드를 검색결과
+        목록에서 확보한 값(cand)으로 보완한다."""
+        get_all_authors = bool(cfg.get('GET_ALL_AUTHORS', DEFAULTS['GET_ALL_AUTHORS']))
+        if not item.get('author'):
+            names = cand['authors_all'] if get_all_authors else (
+                cand['authors_rep'] or cand['authors_all'][:1])
+            if names:
+                item['author'] = ', '.join(names)
+        if not item.get('isbn') and cand.get('isbn'):
+            item['isbn'] = cand['isbn']
+        if not item.get('publisher') and cand.get('publisher'):
+            item['publisher'] = cand['publisher']
+        if not item.get('pubdate') and cand.get('pubdate_text'):
+            pub_date = self._parse_korean_date(cand['pubdate_text'])
+            if pub_date:
+                item['pubdate'] = pub_date.strftime('%Y-%m-%d')
+
+    def _item_from_search_hint(self, cand, cfg):
+        """상세페이지 조회/파싱이 완전히 실패했을 때, 검색결과 목록에서
+        확보한 정보만으로 최소한의 항목을 구성한다."""
+        get_all_authors = bool(cfg.get('GET_ALL_AUTHORS', DEFAULTS['GET_ALL_AUTHORS']))
+        names = cand['authors_all'] if get_all_authors else (
+            cand['authors_rep'] or cand['authors_all'][:1])
+
+        item = {
+            'title': cand['title'],
+            'author': ', '.join(names) if names else '',
+            'publisher': cand.get('publisher') or '',
+            'summary': '',
+            'isbn': cand.get('isbn') or '',
+            'cover_url': '',
+            'source_id': cand.get('product_code') or '',
+            'source_url': cand['detail_url'],
+        }
+        if cand.get('pubdate_text'):
+            pub_date = self._parse_korean_date(cand['pubdate_text'])
+            if pub_date:
+                item['pubdate'] = pub_date.strftime('%Y-%m-%d')
+        return item
 
     # ------------------------------------------------------------------
     # 상세 페이지 (product.kyobobook.co.kr/detail/<상품코드>)
