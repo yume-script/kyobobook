@@ -188,14 +188,17 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
     # ------------------------------------------------------------------
 
     def search(self, db_type, query):
+        print(f"[KyoboBookMetadataProvider] search called db_type={db_type!r} query={query!r}")
         q = str(query or '').strip()
         cfg = self.get_plugin_config(db_type, default={})
+        print(f"[KyoboBookMetadataProvider] config={cfg!r}")
 
         self._log(cfg, logging.INFO, '=== search() 시작: db_type=%s query=%r ===', db_type, q)
         if self._logging_enabled(cfg):
             self._log(cfg, logging.DEBUG, '현재 설정: %r', cfg)
 
         if not q:
+            print("[KyoboBookMetadataProvider] empty query, returning empty items")
             self._log(cfg, logging.WARNING, '검색어가 비어 있어 빈 결과를 반환합니다.')
             return {'success': True, 'items': []}
 
@@ -206,14 +209,19 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         try:
             root = self._fetch_search_page(q, cfg)
         except Exception as e:
+            print(f"[KyoboBookMetadataProvider] search page fetch FAILED: {e!r}")
+            import traceback
+            print(traceback.format_exc())
             self._log_exception(cfg, '검색 요청 중 예외 발생: query=%r', q)
             return {'success': False, 'error': '교보문고 검색 요청 실패: %s' % e}
 
         if root is None:
+            print("[KyoboBookMetadataProvider] search page response was empty")
             self._log(cfg, logging.WARNING, '검색 응답이 비어 있습니다. (root is None)')
             return {'success': True, 'items': []}
 
         candidates = self._parse_search_results(root, cfg)
+        print(f"[KyoboBookMetadataProvider] parsed {len(candidates)} candidate(s)")
         self._log(cfg, logging.INFO, '검색결과 후보 %d건 발견', len(candidates))
         if self._logging_enabled(cfg):
             for i, cand in enumerate(candidates[:max_results], 1):
@@ -221,6 +229,7 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
                            i, cand.get('title'), cand.get('isbn'), cand.get('detail_url'))
 
         if not candidates:
+            print("[KyoboBookMetadataProvider] 0 candidates — page markup mismatch or blocked?")
             self._log(cfg, logging.WARNING,
                        '검색결과 후보가 0건입니다. 검색결과 페이지 마크업이 바뀌었거나 '
                        '차단(403/캡차 등)되었을 수 있습니다. 로그의 응답 상태/본문 길이를 확인하세요.')
@@ -234,7 +243,8 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             item = None
             try:
                 item = self._fetch_detail(detail_url, cfg)
-            except Exception:
+            except Exception as e:
+                print(f"[KyoboBookMetadataProvider] detail fetch FAILED for {detail_url!r}: {e!r}")
                 # 개별 상세페이지 실패는 건너뛰고 계속 진행
                 self._log_exception(cfg, '상세페이지 조회 실패: url=%s', detail_url)
 
@@ -255,10 +265,12 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
                            '상세 파싱 실패 — 검색결과 정보만으로 대체 항목 생성: url=%s', detail_url)
                 items.append(item)
 
+        print(f"[KyoboBookMetadataProvider] search returning {len(items)} item(s)")
         self._log(cfg, logging.INFO, '=== search() 종료: 최종 %d건 반환 ===', len(items))
         return {'success': True, 'items': items}
 
     def apply(self, db_type, book_id, item_data):
+        print(f"[KyoboBookMetadataProvider] apply called db_type={db_type!r} book_id={book_id!r}")
         cfg = self.get_plugin_config(db_type, default={})
         self._log(cfg, logging.INFO, '=== apply() 시작: db_type=%s book_id=%s ===', db_type, book_id)
         if self._logging_enabled(cfg):
@@ -313,15 +325,20 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
 
     def _fetch_search_page(self, query, cfg):
         url = SEARCH_URL % quote(query)
+        print(f"[KyoboBookMetadataProvider] fetching search URL: {url}")
         self._log(cfg, logging.DEBUG, '검색 요청 URL: %s', url)
         resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+        print(f"[KyoboBookMetadataProvider] search response status={resp.status_code} "
+              f"final_url={resp.url} content-type={resp.headers.get('Content-Type')}")
         self._log(cfg, logging.DEBUG, '검색 응답 status=%s, 최종 URL=%s, Content-Type=%s',
                   resp.status_code, resp.url, resp.headers.get('Content-Type'))
         resp.raise_for_status()
         resp.encoding = 'utf-8'
         raw = resp.text.strip()
+        print(f"[KyoboBookMetadataProvider] search response body length: {len(raw)} chars")
         self._log(cfg, logging.DEBUG, '검색 응답 본문 길이: %d자', len(raw))
         if not raw:
+            print("[KyoboBookMetadataProvider] search response body is EMPTY")
             self._log(cfg, logging.WARNING, '검색 응답 본문이 비어 있습니다.')
             return None
         return fromstring(raw)
