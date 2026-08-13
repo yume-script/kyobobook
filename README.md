@@ -4,6 +4,37 @@
 YongSeok Choi)을 [BookOasis 플러그인 가이드](guide_plugins.md) 3장의
 폴더 기반 규격(`search`/`apply` 필수 계약)에 맞춰 이식했습니다.
 
+## ⚠️ 2026-08 결정적 수정: 검색이 안 뜨던 원인
+
+실제로 화면에 결과가 뜨는 다른 BookOasis 플러그인(`unified_book`)의 소스를
+대조해본 결과, **`search()`는 `{'success': True, 'items': [...]}` 형태가
+아니라 아이템 딕셔너리로 이루어진 평범한 `list`를 그대로 반환해야** 한다는
+것을 확인했습니다. 이전 버전은 딕셔너리로 감싸서 반환하고 있었고, 코어는
+이를 리스트로 인식하지 못해 **요청/파싱은 전부 정상 동작했는데도 화면에는
+항상 결과가 0건으로 보였습니다.**
+
+같은 대조 과정에서 각 아이템의 필드 이름과 `books` 테이블의 실제 컬럼명도
+확인해 전부 맞춰 고쳤습니다:
+
+| 이전(잘못된 키) | 수정 후(확인된 실제 키) |
+| :--- | :--- |
+| `cover_url` | `cover` |
+| `summary` | `description` (검색결과 아이템 키) / DB 컬럼은 `summary` |
+| `pubdate` | `pubDate` (검색결과 아이템 키) / DB 컬럼은 `release_date` |
+| `source_url` | `link` (DB 컬럼명도 `link`) |
+| (없음) | `source` (예: `"교보문고"`) — 신설 |
+| `{'success':bool,'items':list}` | 그냥 `list` — `search()` 반환 형식 자체 수정 |
+
+`apply()`도 `unified_book`의 실제 `UPDATE` 문을 참고해
+`title`/`author`/`publisher`/`summary`/`link`/`release_date`/`isbn`/
+`cover_image` 컬럼에 맞게 다시 작성했고, `PRAGMA table_info` /
+`SHOW COLUMNS`로 실제 존재하는 컬럼만 동적으로 골라 쓰도록 했습니다.
+표지 이미지는 URL을 그대로 저장하지 않고 Pillow로 내려받아 webp로 변환한
+뒤 `covers/<library_id>/` 아래에 저장하고 그 상대경로를 `cover_image`에
+넣습니다(Pillow가 없으면 표지만 건너뛰고 나머지 필드는 정상 적용됩니다 —
+`requirements.txt`에 `Pillow`를 추가해 두었으니 플러그인 재설치 시 함께
+설치됩니다).
+
 ## 무엇이 바뀌었나
 
 | 항목 | Calibre 원본 | BookOasis 버전 |
@@ -75,15 +106,26 @@ kyobobook/
   목차(TOC) 첨부 옵션의 기본 취지는 원본 플러그인과 동일하게 유지했지만,
   실제 xpath는 새 상세페이지/검색결과 구조에 맞춰 다시 작성했습니다.
 
-## 적용(`apply`)에 대한 가정
+## `apply()` 동작 (확인된 실제 `books` 테이블 컬럼 기준)
 
-원본 플러그인은 Calibre GUI가 `Metadata` 객체를 받아 내부적으로 필드를 반영했기 때문에
-"DB에 어떻게 쓰는지"에 대한 코드가 없었습니다. 이 버전에서는 `apply()`가
-`item_data`에 담긴 `title`/`author`/`publisher`/`summary`/`isbn`/`pubdate`/`language` 값을
-`self.get_db_gateway(db_type)`를 통해 `books` 테이블에 직접 `UPDATE`하도록 최소 구현해두었습니다.
-실제 `books` 테이블의 컬럼명(특히 저자를 문자열로 저장하는지, 별도 테이블로 관리하는지 등)이
-가이드 문서에 명시되어 있지 않으므로, BookOasis 코어의 실제 스키마에 맞춰
-`apply()` 내부의 `fields` 매핑을 조정해야 할 수 있습니다.
+다른 실제 동작하는 플러그인(`unified_book`)의 `apply()` 구현을 참고해
+`books` 테이블의 실제 컬럼명을 확인했습니다: `title`, `author`,
+`publisher`, `summary`, `link`, `release_date`, `isbn`, `cover_image`,
+`cover_updated_at`. `apply()`는 `PRAGMA table_info(books)`(SQLite) 또는
+`SHOW COLUMNS FROM books`(MariaDB)로 실제 존재하는 컬럼만 골라 그 컬럼에만
+값을 씁니다 — 스키마가 라이브러리마다 조금 달라도 안전하게 동작합니다.
+
+검색결과 아이템의 키(`title`/`author`/`publisher`/`description`/`isbn`/
+`cover`/`link`/`pubDate`)는 DB 컬럼명과 이름이 다른 것들이 있습니다
+(`description`→`summary`, `pubDate`→`release_date`, `cover`→다운로드 후
+`cover_image`). `apply()`가 이 매핑을 처리합니다.
+
+표지(`cover_image`)는 URL을 그대로 저장하지 않고, Pillow로 이미지를
+내려받아 webp로 변환한 뒤 `covers/<library_id>/book_<해시>.webp`에 저장하고
+그 상대경로(`<library_id>/book_<해시>.webp`)를 DB에 넣습니다 — 다른
+플러그인과 동일한 저장 관례입니다. Pillow가 설치되어 있지 않으면 표지만
+건너뛰고 나머지 필드(제목/저자/출판사/책소개/링크/발행일/ISBN)는 정상
+적용됩니다.
 
 ## 설치 및 등록
 

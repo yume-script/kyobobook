@@ -37,11 +37,13 @@ Next.js(React) 렌더링 페이지로 완전히 바뀌었습니다. 주요 변�
 """
 
 import contextlib
+import hashlib
 import logging
 import os
 import re
 import traceback
 from datetime import datetime
+from io import BytesIO
 from logging.handlers import RotatingFileHandler
 from urllib.parse import quote, urljoin
 
@@ -200,7 +202,7 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         if not q:
             print("[KyoboBookMetadataProvider] empty query, returning empty items")
             self._log(cfg, logging.WARNING, '검색어가 비어 있어 빈 결과를 반환합니다.')
-            return {'success': True, 'items': []}
+            return []
 
         max_results = self._as_int(cfg.get('MAX_DOWNLOADS'), DEFAULTS['MAX_DOWNLOADS'])
         max_results = max(1, min(20, max_results))
@@ -213,12 +215,12 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             import traceback
             print(traceback.format_exc())
             self._log_exception(cfg, '검색 요청 중 예외 발생: query=%r', q)
-            return {'success': False, 'error': '교보문고 검색 요청 실패: %s' % e}
+            return []
 
         if root is None:
             print("[KyoboBookMetadataProvider] search page response was empty")
             self._log(cfg, logging.WARNING, '검색 응답이 비어 있습니다. (root is None)')
-            return {'success': True, 'items': []}
+            return []
 
         candidates = self._parse_search_results(root, cfg)
         print(f"[KyoboBookMetadataProvider] parsed {len(candidates)} candidate(s)")
@@ -233,7 +235,7 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             self._log(cfg, logging.WARNING,
                        '검색결과 후보가 0건입니다. 검색결과 페이지 마크업이 바뀌었거나 '
                        '차단(403/캡차 등)되었을 수 있습니다. 로그의 응답 상태/본문 길이를 확인하세요.')
-            return {'success': True, 'items': []}
+            return []
 
         items = []
         for cand in candidates:
@@ -267,7 +269,7 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
 
         print(f"[KyoboBookMetadataProvider] search returning {len(items)} item(s)")
         self._log(cfg, logging.INFO, '=== search() 종료: 최종 %d건 반환 ===', len(items))
-        return {'success': True, 'items': items}
+        return items
 
     def apply(self, db_type, book_id, item_data):
         print(f"[KyoboBookMetadataProvider] apply called db_type={db_type!r} book_id={book_id!r}")
@@ -280,48 +282,132 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             self._log(cfg, logging.WARNING, 'item_data가 비어 있어 적용을 건너뜁니다.')
             return False, '적용할 메타데이터가 없습니다.'
 
-        fields = {}
-        if item_data.get('title'):
-            fields['title'] = item_data['title']
-        if item_data.get('author'):
-            fields['author'] = item_data['author']
-        if item_data.get('publisher'):
-            fields['publisher'] = item_data['publisher']
-        if item_data.get('summary'):
-            fields['description'] = item_data['summary']
-        if item_data.get('isbn'):
-            fields['isbn'] = item_data['isbn']
-        if item_data.get('pubdate'):
-            fields['pubdate'] = item_data['pubdate']
-        if item_data.get('language'):
-            fields['language'] = item_data['language']
+        try:
+            gateway = self.get_db_gateway(db_type)
+        except Exception as e:
+            print(f"[KyoboBookMetadataProvider] get_db_gateway FAILED: {e!r}")
+            self._log_exception(cfg, 'get_db_gateway 실패: book_id=%s', book_id)
+            return False, 'DB 연결 실패: %s' % e
 
-        if not fields:
+        # books 테이블 실제 컬럼 목록을 확인해 isbn/cover_image 등
+        # 없을 수 있는 컬럼에 대한 UPDATE 오류를 피한다. (SQLite/MariaDB
+        # 둘 다 지원하기 위해 두 방식을 순서대로 시도)
+        def _try_pragma():
+            info = gateway.fetch_all("PRAGMA table_info(books)")
+            return [row['name'].lower() for row in info] if info else []
+
+        def _try_show_columns():
+            info = gateway.fetch_all("SHOW COLUMNS FROM books")
+            return [row['Field'].lower() for row in info] if info else []
+
+        columns = []
+        for attempt in (_try_pragma, _try_show_columns):
+            try:
+                columns = attempt()
+                if columns:
+                    break
+            except Exception as e:
+                print(f"[KyoboBookMetadataProvider] column introspection attempt failed: {e!r}")
+                continue
+        self._log(cfg, logging.DEBUG, 'books 테이블 컬럼: %r', columns)
+
+        # 표지 이미지: 원격 URL을 그대로 cover_image 컬럼에 넣지 않고,
+        # 다운로드해서 앱의 covers/ 디렉토리에 저장한 상대경로를 넣는다
+        # (BookOasis의 다른 메타데이터 플러그인과 동일한 관례).
+        cover_rel_path = None
+        cover_url = item_data.get('cover')
+        if cover_url and 'cover_image' in columns:
+            cover_rel_path = self._download_cover(gateway, book_id, cover_url, cfg)
+
+        pub_date = item_data.get('pubDate') or ''
+
+        set_parts = []
+        params = []
+
+        def _add(col, value):
+            if col in columns or not columns:
+                set_parts.append('%s = ?' % col)
+                params.append(value)
+
+        if item_data.get('title'):
+            _add('title', item_data['title'])
+        if item_data.get('author'):
+            _add('author', item_data['author'])
+        if item_data.get('publisher'):
+            _add('publisher', item_data['publisher'])
+        if item_data.get('description') and 'summary' in columns:
+            _add('summary', item_data['description'])
+        if item_data.get('link') and 'link' in columns:
+            _add('link', item_data['link'])
+        if pub_date and 'release_date' in columns:
+            _add('release_date', pub_date)
+        if item_data.get('isbn') and 'isbn' in columns:
+            _add('isbn', item_data['isbn'])
+        if cover_rel_path:
+            _add('cover_image', cover_rel_path)
+            if 'cover_updated_at' in columns:
+                set_parts.append('cover_updated_at = CURRENT_TIMESTAMP')
+
+        if not set_parts:
             self._log(cfg, logging.WARNING, '적용 가능한 필드가 없습니다. item_data=%r', item_data)
             return False, '적용할 메타데이터가 없습니다.'
 
         try:
-            gateway = self.get_db_gateway(db_type)
-            set_clause = ', '.join('%s = ?' % k for k in fields.keys())
-            params = list(fields.values()) + [book_id]
-            self._log(cfg, logging.DEBUG, 'UPDATE books SET %s WHERE id = ? / params=%r',
-                       set_clause, params)
-            gateway.execute(
-                'UPDATE books SET %s WHERE id = ?' % set_clause, params)
-            self._log(cfg, logging.INFO, 'apply() 성공: book_id=%s fields=%r',
-                       book_id, list(fields.keys()))
-            return True, '교보문고 메타데이터를 적용했습니다.'
+            sql = 'UPDATE books SET %s WHERE id = ?' % ', '.join(set_parts)
+            self._log(cfg, logging.DEBUG, 'SQL: %s / params=%r', sql, params + [book_id])
+            gateway.execute(sql, params + [book_id])
+            print(f"[KyoboBookMetadataProvider] apply() DB update OK for book_id={book_id!r}")
+            self._log(cfg, logging.INFO, 'apply() 성공: book_id=%s', book_id)
+            return True, '[교보문고] 정보가 성공적으로 적용되었습니다.'
         except Exception as e:
+            print(f"[KyoboBookMetadataProvider] apply() DB update FAILED: {e!r}")
             self._log_exception(cfg, 'apply() 중 DB 반영 실패: book_id=%s', book_id)
             return False, '메타데이터 적용 실패: %s' % e
+
+    def _download_cover(self, gateway, book_id, cover_url, cfg):
+        """표지 이미지를 내려받아 covers/<library_id>/ 아래에 webp로 저장하고,
+        DB의 cover_image 컬럼에 넣을 상대경로를 반환한다. Pillow가 없거나
+        실패하면 None을 반환한다(적용 자체는 계속 진행됨)."""
+        try:
+            from PIL import Image
+        except ImportError:
+            self._log(cfg, logging.WARNING,
+                       'Pillow가 설치되어 있지 않아 표지 다운로드를 건너뜁니다. '
+                       'requirements.txt에 Pillow를 추가하고 플러그인을 재설치하세요.')
+            return None
+
+        try:
+            book = gateway.fetch_one(
+                'SELECT file_path, library_id FROM books WHERE id = ?', (book_id,))
+            if not book:
+                return None
+            file_path = book['file_path'] if 'file_path' in book.keys() else book.get('file_path')
+            library_id = book['library_id'] if 'library_id' in book.keys() else book.get('library_id')
+
+            base_dir = os.path.abspath(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..'))
+            covers_dir = os.path.join(base_dir, 'covers', str(library_id))
+            os.makedirs(covers_dir, exist_ok=True)
+
+            name_for_hash = os.path.basename(file_path) if file_path else str(book_id)
+            book_hash = hashlib.md5(name_for_hash.encode('utf-8')).hexdigest()
+            cover_filename = 'book_%s.webp' % book_hash
+            dest_path = os.path.join(covers_dir, cover_filename)
+
+            resp = requests.get(cover_url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
+            resp.raise_for_status()
+            with Image.open(BytesIO(resp.content)) as img:
+                img.save(dest_path, 'WEBP', quality=95)
+
+            self._log(cfg, logging.DEBUG, '표지 저장 완료: %s', dest_path)
+            return '%s/%s' % (library_id, cover_filename)
+        except Exception:
+            self._log_exception(cfg, '표지 다운로드/저장 실패: book_id=%s url=%s', book_id, cover_url)
+            return None
 
     # ------------------------------------------------------------------
     # 검색 결과 페이지
     # ------------------------------------------------------------------
-    # NOTE: 아래 두 메서드는 새 검색결과 페이지의 실제 HTML을 확보하지
-    # 못한 상태에서 URL 패턴만 갱신한 "최선의 추정" 구현입니다.
-    # 실제 검색결과 페이지 소스를 확보하는 대로 _parse_search_results의
-    # xpath를 다시 맞춰야 정상 동작합니다.
 
     def _fetch_search_page(self, query, cfg):
         url = SEARCH_URL % quote(query)
@@ -449,10 +535,10 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             item['isbn'] = cand['isbn']
         if not item.get('publisher') and cand.get('publisher'):
             item['publisher'] = cand['publisher']
-        if not item.get('pubdate') and cand.get('pubdate_text'):
+        if not item.get('pubDate') and cand.get('pubdate_text'):
             pub_date = self._parse_korean_date(cand['pubdate_text'])
             if pub_date:
-                item['pubdate'] = pub_date.strftime('%Y-%m-%d')
+                item['pubDate'] = pub_date.strftime('%Y-%m-%d')
 
     def _item_from_search_hint(self, cand, cfg):
         """상세페이지 조회/파싱이 완전히 실패했을 때, 검색결과 목록에서
@@ -465,16 +551,16 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             'title': cand['title'],
             'author': ', '.join(names) if names else '',
             'publisher': cand.get('publisher') or '',
-            'summary': '',
+            'description': '',
             'isbn': cand.get('isbn') or '',
-            'cover_url': '',
-            'source_id': cand.get('product_code') or '',
-            'source_url': cand['detail_url'],
+            'cover': '',
+            'link': cand['detail_url'],
+            'source': '교보문고',
         }
         if cand.get('pubdate_text'):
             pub_date = self._parse_korean_date(cand['pubdate_text'])
             if pub_date:
-                item['pubdate'] = pub_date.strftime('%Y-%m-%d')
+                item['pubDate'] = pub_date.strftime('%Y-%m-%d')
         return item
 
     # ------------------------------------------------------------------
@@ -527,12 +613,14 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
             'title': title,
             'author': ', '.join(authors) if authors else '',
             'publisher': publisher or '',
-            'summary': comments or '',
+            'description': comments or '',
             'isbn': isbn or '',
-            'cover_url': cover_url or '',
-            'source_id': book_id,
-            'source_url': url,
+            'cover': cover_url or '',
+            'link': url,
+            'source': '교보문고',
         }
+        # 확인된 핵심 스키마(title/author/publisher/description/isbn/cover/
+        # link/source) 외의 부가 필드. 코어가 안 쓰면 무해하게 무시된다.
         if series:
             item['series'] = series
             if series_index:
@@ -542,13 +630,14 @@ class KyoboBookMetadataProvider(BaseMetadataProvider):
         if tags:
             item['tags'] = tags
         if pubdate:
-            item['pubdate'] = pubdate.strftime('%Y-%m-%d')
+            item['pubDate'] = pubdate.strftime('%Y-%m-%d')
         if language:
             item['language'] = language
+        item['source_id'] = book_id
 
         self._log(cfg, logging.DEBUG,
                    '상세 파싱 필드: authors=%r isbn=%r publisher=%r pubdate=%r '
-                   'cover_url=%r tags=%r series=%r rating=%r',
+                   'cover=%r tags=%r series=%r rating=%r',
                    authors, isbn, publisher, pubdate, cover_url, tags, series, rating)
 
         return item
